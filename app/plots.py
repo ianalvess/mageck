@@ -25,12 +25,22 @@ def build_volcano_plot(
         fdr_threshold: FDR cutoff used to color genes as significant.
         lfc_threshold: absolute LFC cutoff used to color genes as significant.
 
+    A gene with an FDR of exactly 0 has no finite -log10(FDR), so it is drawn one order
+    of magnitude above the smallest non-zero FDR in the file (the rule used by the MLE
+    beta plot). That position is a display convention only: the hover still shows the
+    true FDR and significance uses the original FDR values.
+
     Returns:
         A Plotly Figure ready to be rendered (e.g. with st.plotly_chart).
     """
     plot_df = df.copy()
 
-    plot_df["neg_log10_fdr"] = -np.log10(plot_df["best_fdr"].clip(lower=1e-300))
+    # An FDR of exactly 0 would map to y = 300 and squash every other gene, so floor it one
+    # order of magnitude below the smallest non-zero FDR in the file (same rule as the MLE beta plot).
+    fdr_values = plot_df["best_fdr"]
+    smallest_nonzero = fdr_values[fdr_values > 0].min()
+    floor = smallest_nonzero / 10 if pd.notna(smallest_nonzero) else 1e-300
+    plot_df["neg_log10_fdr"] = -np.log10(fdr_values.clip(lower=floor))
 
     is_significant = (plot_df["best_fdr"] < fdr_threshold) & (
         plot_df["best_lfc"].abs() > lfc_threshold
@@ -67,8 +77,11 @@ def compute_gini_index(values: pd.Series, log_scale: bool = False) -> float:
 
     Args:
         values: a Series of non-negative counts (e.g. read counts per sgRNA).
-        log_scale: if True, compute the index on log2(count + 1), which is
-            how the MAGeCK countsummary reports its GiniIndex. Raw counts
+        log_scale: if True, compute the index on log2(count + 1). MAGeCK's
+            countsummary GiniIndex uses ln(count + 1), which gives the same index
+            because the Gini index does not depend on the log base. MAGeCK's formula
+            divides by (n - 1) instead of n, so its value is this one times
+            n / (n - 1), a negligible difference for real library sizes. Raw counts
             (the default) are far more sensitive to a few dominant sgRNAs.
 
     Returns:
@@ -229,13 +242,33 @@ def compare_gene_summaries(
         label1: display name for the first screen's columns.
         label2: display name for the second screen's columns.
 
-    Returns:
+        Returns:
         A merged DataFrame with one row per gene present in either
-        screen, with per-screen LFC/FDR columns and a "concordance"
-        column ("Both", "<label1> only", "<label2> only", "Neither").
+        screen, with per-screen LFC/FDR/direction columns and a
+        "concordance" column: "Both" (significant in both screens, same
+        direction), "Opposite direction" (significant in both screens,
+        depleted in one and enriched in the other), "<label1> only",
+        "<label2> only" or "Neither".
+
+    Raises:
+        ValueError: if label1 and label2 are equal (the per-screen columns would
+            collide), if a DataFrame has no "direction" column, or a gene that is
+            significant in both screens has a direction other than "neg"/"pos".
+
+    Known limitation: the direction comes from app.parser.load_gene_summary, which
+    picks "neg" when the neg and pos FDRs are exactly equal.
     """
-    merged = df1[["id", "best_lfc", "best_fdr"]].merge(
-        df2[["id", "best_lfc", "best_fdr"]],
+    if label1 == label2:
+        raise ValueError("label1 and label2 must be different")
+
+    for name, frame in ((label1, df1), (label2, df2)):
+        if "direction" not in frame.columns:
+            raise ValueError(
+                f"Screen '{name}' has no 'direction' column; load it with app.parser.load_gene_summary"
+            )
+
+    merged = df1[["id", "best_lfc", "best_fdr", "direction"]].merge(
+        df2[["id", "best_lfc", "best_fdr", "direction"]],
         on="id",
         how="outer",
         suffixes=(f"_{label1}", f"_{label2}"),
@@ -243,9 +276,26 @@ def compare_gene_summaries(
 
     sig1 = merged[f"best_fdr_{label1}"] < fdr_threshold
     sig2 = merged[f"best_fdr_{label2}"] < fdr_threshold
+    both_significant = sig1 & sig2
 
-    conditions = [sig1 & sig2, sig1 & ~sig2, ~sig1 & sig2]
-    choices = ["Both", f"{label1} only", f"{label2} only"]
+    direction1 = merged[f"direction_{label1}"]
+    direction2 = merged[f"direction_{label2}"]
+
+    # A direction is only compared once both are explicitly "neg" or "pos": a missing
+    # value must never be mistaken for "opposite" (NaN != "neg" is True).
+    valid_directions = direction1.isin(["neg", "pos"]) & direction2.isin(["neg", "pos"])
+    invalid = both_significant & ~valid_directions
+    if invalid.any():
+        genes = ", ".join(merged.loc[invalid, "id"].astype(str).head(5))
+        raise ValueError(
+            f"Genes significant in both screens have no valid direction ('neg' or 'pos'): {genes}"
+        )
+
+    same_direction = both_significant & (direction1 == direction2)
+    opposite_direction = both_significant & (direction1 != direction2)
+
+    conditions = [same_direction, opposite_direction, sig1 & ~sig2, ~sig1 & sig2]
+    choices = ["Both", "Opposite direction", f"{label1} only", f"{label2} only"]
     merged["concordance"] = np.select(conditions, choices, default="Neither")
 
     return merged
@@ -275,7 +325,7 @@ def build_screen_comparison_plot(
         labels={f"best_lfc_{label1}": f"LFC ({label1})", f"best_lfc_{label2}": f"LFC ({label2})"},
         title=f"Gene LFC Comparison: {label1} vs {label2}",
         color_discrete_map={
-            "Both": "#2ca02c",
+            "Both": "#2ca02c",  "Opposite direction": "#d62728",
             f"{label1} only": "#1f77b4",
             f"{label2} only": "#ff7f0e",
             "Neither": "#cccccc",
@@ -479,55 +529,6 @@ def build_beta_comparison_plot(
     )
 
     fig.update_layout(height=600)
-    return fig
-
-def build_gc_content_plot(gc_df: pd.DataFrame, sample_name: str = "Sample", nbins: int = 50) -> go.Figure:
-    """Build a density plot of per-read GC content.
-
-    Bins the data in Python first (instead of letting Plotly send every
-    raw read value to the browser), since GC content is often computed
-    over millions of reads for large FASTQ files — sending the raw
-    values would exceed Streamlit's message size limit.
-
-    Args:
-        gc_df: DataFrame produced by app.fastq_qc.compute_gc_distribution.
-        sample_name: label used in the plot title.
-        nbins: number of histogram bins.
-
-    Returns:
-        A Plotly Figure ready to be rendered.
-    """
-    counts, bin_edges = np.histogram(gc_df["gc_percent"], bins=nbins, range=(0, 100), density=True)
-    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
-
-    fig = px.bar(
-        x=bin_centers,
-        y=counts,
-        labels={"x": "mean % GC content", "y": "density"},
-        title=f"GC Content Distribution ({sample_name})",
-    )
-    fig.update_traces(marker_line_width=0)
-    fig.update_layout(height=400, showlegend=False, bargap=0)
-    return fig
-
-def build_quality_profile_plot(quality_df: pd.DataFrame, sample_name: str = "Sample") -> go.Figure:
-    """Build a line plot of median base quality by read position.
-
-    Args:
-        quality_df: DataFrame produced by app.fastq_qc.compute_quality_profile.
-        sample_name: label used in the plot title.
-
-    Returns:
-        A Plotly Figure ready to be rendered.
-    """
-    fig = px.line(
-        quality_df,
-        x="position",
-        y="median_quality",
-        labels={"position": "base position", "median_quality": "median quality"},
-        title=f"Base Quality Distribution ({sample_name})",
-    )
-    fig.update_layout(height=400, showlegend=False, yaxis_range=[0, 45])
     return fig
 
 def build_beta_score_plot(
