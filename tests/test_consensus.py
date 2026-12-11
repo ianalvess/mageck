@@ -57,3 +57,67 @@ assert not bool(capped.loc["U2", "mle_unstable"]) and capped.loc["U2", "methods_
 uncapped = build_consensus_table(mle_df=unstable, mle_condition="T", mle_max_abs_beta=None).set_index("Gene")
 assert uncapped.loc["U1", "methods_supporting"] == 1
 print("OK: unstable MLE betas are flagged and do not count as support")
+
+# BIO-002: duplicate gene IDs are rejected, and barely overlapping inputs are reported
+from app.consensus import describe_duplicate_genes, find_duplicate_genes, gene_overlap_report
+
+assert find_duplicate_genes(rra, mle) == {}
+assert find_duplicate_genes(None, None) == {}
+rra_duplicated = pd.concat([rra, rra.iloc[[0]]], ignore_index=True)
+mle_duplicated = pd.concat([mle, mle.iloc[[1, 1]]], ignore_index=True)
+assert find_duplicate_genes(rra_duplicated, mle) == {"rra": ["G1"]}
+assert find_duplicate_genes(rra, mle_duplicated) == {"mle": ["G2"]}
+assert find_duplicate_genes(rra_duplicated, mle_duplicated) == {"rra": ["G1"], "mle": ["G2"]}
+message = describe_duplicate_genes({"rra": ["G1"], "mle": [f"M{i}" for i in range(8)]})
+assert "RRA" in message and "G1" in message and "and 3 more" in message, message
+for bad_rra, bad_mle, source in ((rra_duplicated, mle, "RRA"), (rra, mle_duplicated, "MLE")):
+    try:
+        build_consensus_table(rra_df=bad_rra, mle_df=bad_mle, mle_condition="T")
+    except ValueError as error:
+        assert "Duplicate gene IDs" in str(error) and source in str(error), error
+    else:
+        raise AssertionError(f"duplicate {source} gene IDs should raise ValueError")
+# The convergence table has one row per sgRNA, so repeated genes there are normal
+assert len(build_consensus_table(convergent_df=convergent)) == 2
+print("OK: duplicate RRA or MLE gene IDs are detected and rejected")
+
+assert gene_overlap_report(rra, mle) == []  # 3 of 4 shared
+assert gene_overlap_report(rra, None, None) == []
+assert gene_overlap_report(rra, mle, convergent) == []
+exactly_half = pd.DataFrame({"Gene": ["G1", "G2", "X1", "X2"]})
+assert gene_overlap_report(rra, exactly_half) == []  # 2 of 4 equals the threshold: no warning
+other_library = pd.DataFrame({"Gene": ["X1", "X2", "X3"], "T|beta": 1.0, "T|fdr": 0.01})
+report = gene_overlap_report(rra, other_library)
+assert len(report) == 1 and "RRA and MLE" in report[0] and "Only 0 of the 3" in report[0], report
+# The smaller set sets the denominator: 2 of 2 convergent genes are in a large RRA table
+assert gene_overlap_report(rra, None, convergent) == []
+wrong_convergent = pd.DataFrame({"Gene": ["X1", "X1", "X2"]})
+report = gene_overlap_report(rra, mle, wrong_convergent)
+assert len(report) == 2 and "RRA and convergence" in report[0] and "MLE and convergence" in report[1], report
+report = gene_overlap_report(rra, pd.DataFrame({"Gene": ["g1 ", "g2", "x"]}))
+assert len(report) == 1 and "Ignoring case and surrounding spaces would match 2" in report[0], report
+assert "Ignoring case" not in gene_overlap_report(rra, other_library)[0]
+# Names are never merged or renamed: build_consensus_table keeps exact matching
+loose = build_consensus_table(rra_df=rra, mle_df=pd.DataFrame({"Gene": ["g1"], "T|beta": 1.0, "T|fdr": 0.01}), mle_condition="T")
+assert len(loose) == 5, loose
+print("OK: low gene-name overlap is reported without changing the merge")
+
+# BIO-003: rra_direction follows the FDR choice, not the sign of best_lfc, and only supported genes get a consensus direction
+rra_bio003 = pd.DataFrame(
+    {
+        "id": ["NEG_POSITIVE_LFC", "POS_NEGATIVE_LFC", "NON_HIT"],
+        "best_fdr": [0.001, 0.002, 0.7],
+        "best_lfc": [2.0, -2.0, 0.1],
+        "direction": ["neg", "pos", "pos"],
+    }
+)
+bio003 = build_consensus_table(rra_df=rra_bio003).set_index("Gene")
+assert bio003.loc["NEG_POSITIVE_LFC", "rra_direction"] == "depleted" and bio003.loc["NEG_POSITIVE_LFC", "rra_lfc"] == 2.0
+assert bio003.loc["POS_NEGATIVE_LFC", "rra_direction"] == "enriched" and bio003.loc["POS_NEGATIVE_LFC", "rra_lfc"] == -2.0
+assert bio003.loc["NEG_POSITIVE_LFC", "consensus_direction"] == "depleted"
+assert bio003.loc["POS_NEGATIVE_LFC", "consensus_direction"] == "enriched"
+# a non-hit keeps its rra_direction column value but has no support and no consensus direction
+assert bool(bio003.loc["NON_HIT", "rra_support"]) is False
+assert bio003.loc["NON_HIT", "rra_direction"] == "enriched" and bio003.loc["NON_HIT", "consensus_direction"] == ""
+assert bio003.loc["NON_HIT", "rra_fdr"] == 0.7
+print("OK: rra_direction follows the FDR choice, not the LFC sign; non-hits get no consensus direction")
