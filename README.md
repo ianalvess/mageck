@@ -10,7 +10,7 @@ A Dockerized Streamlit dashboard that makes CRISPR screen analysis with \[MAGeCK
 
 
 
-**Pipeline**: run `mageck count`, `mageck test` and `mageck mle` on files that live in `data/input/`, and compute GC content and base quality directly from raw FASTQ files.
+**Pipeline**: run `mageck count`, `mageck test` and `mageck mle` on files that live in `data/input/`.
 
 **Quality Control**: mapping rate and zero-count sgRNAs per sample, per-sample read distribution with two Gini indices, and a sample overview (correlation heatmap and PCA).
 
@@ -78,9 +78,9 @@ Outputs of runs started from the dashboard are written to `data/pipeline\_runs/<
 
 
 
-**Split libraries**: sgRNAs with zero reads in every sample usually mean part of the library file was not used. They inflate zero-count statistics, so the dashboard warns about them and can exclude them from the QC and from `test`/`mle` runs.
+**Split libraries**: sgRNAs with zero reads in every sample usually mean part of the library file was not used. They inflate zero-count statistics, so the dashboard warns about them and can exclude them from the QC and from `test`/`mle` runs. MAGeCK leaves them out of its median calculation, but they still count toward each sample's zero-count fraction: above 30% zero-count sgRNAs in a sample it warns that median normalization may be unstable, and above 45% it switches to total-count normalization.
 
-**Two Gini indices**: the "log2" value follows the MAGeCK countsummary definition (computed on `log2(count + 1)`); the "raw" value is dominated by a few very abundant sgRNAs and flags clonal expansion.
+**Two Gini indices**: the "log2" value uses the same log transformation as the MAGeCK countsummary GiniIndex (MAGeCK uses the natural log, which gives the same index because the Gini index does not depend on the log base). MAGeCK's formula divides by n - 1 instead of n, so its value is ours times n/(n-1), a negligible difference for real library sizes (0.1% at 1,000 sgRNAs). The "raw" value is dominated by a few very abundant sgRNAs and flags clonal expansion.
 
 **MLE FDR**: permutation FDR can have a floor (no gene can pass the threshold) when no control sgRNAs are given; Wald FDR can be over-optimistic with few replicates. Compare both, and confirm hits with another method.
 
@@ -89,6 +89,8 @@ Outputs of runs started from the dashboard are written to `data/pipeline\_runs/<
 **Clonal tumors**: when one replicate is dominated by a few clones, gene-level tests can be driven by a single sample. The convergence analysis looks for sgRNAs enriched in every replicate instead.
 
 **Consensus**: ranks candidates by how many methods support them; it does not validate them, because all methods use the same replicates. MLE betas above 10 in absolute value are flagged as unstable and do not count as support.
+
+**RRA FDR and direction**: for each gene the dashboard takes the smaller of MAGeCK's `neg|fdr` (depletion) and `pos|fdr` (enrichment) as `best_fdr`, and the LFC of that same side as `best_lfc`. The two FDRs are calculated separately as one-sided tests, so `best_fdr` is the better of two tests and not a separately corrected two-sided FDR. Treat it as a screening value and confirm hits with another method. The direction is picked by FDR, not by the sign of the LFC, and exact ties go to `neg`, so the sign of `best_lfc` can disagree with the direction. Every gene with an FDR gets a direction, including non-significant ones, so the direction of a non-hit is not evidence of a biological effect.
 
 
 
@@ -131,7 +133,6 @@ project/
 │   ├── parser.py           # Readers and parsers for MAGeCK outputs
 │   ├── plots.py            # Plotly visualizations
 │   ├── pipeline.py         # Wrappers for MAGeCK count, test and MLE
-│   ├── fastq_qc.py         # Raw FASTQ quality control (GC content, base quality)
 │   ├── library_check.py    # sgRNA library validation and never-observed sgRNA detection
 │   ├── convergence.py      # Replicate convergence analysis
 │   └── consensus.py        # Gene-level consensus across RRA, MLE and convergence
